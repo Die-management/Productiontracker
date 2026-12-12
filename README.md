@@ -1,2 +1,2 @@
-# Test
+# SCM
 SCM material tracking
