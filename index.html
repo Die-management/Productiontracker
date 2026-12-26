@@ -388,6 +388,22 @@ html { touch-action: manipulation; }
     <div id="yieldFourMonthBoxes" class="four-month-mini-grid"></div>
   </div>
 </div>
+
+<!-- PLANNED VS ACTUAL PRODUCTION -->
+<div class="panel" id="plannedActualPanel">
+  <div class="panel-head">
+    <div>
+      <h2>Planned vs Actual Production</h2>
+      <span class="sub">Planned target uses standard speed at 85% machine efficiency and scheduled time less planned downtime only. Unplanned downtime is not deducted.</span>
+    </div>
+    <div class="filters"><label for="plannedActualDate" class="sub">Production date</label><input id="plannedActualDate" type="date" onchange="renderPlannedVsActual()" style="padding:7px 9px;border:1px solid #ccd5e3;border-radius:8px"></div>
+  </div>
+  <div class="panel-body">
+    <div class="cards" id="plannedActualKpis" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px"></div>
+    <div class="table-wrap compact-log-wrap" id="plannedActualTable"></div>
+    <p class="note" style="margin-top:10px">Planned production = available stream-minutes × Ideal Speed × 85% machine efficiency. Actual production = good metres + rejected metres from the existing Daily Production Log (db.production); historical dates are included. Only planned downtime is deducted stream-wise from the 24-hour production day (08:00 to 08:00). Unplanned breakdown, electrical failure and manpower shortage remain included in the target.</p>
+  </div>
+</div>
 </section>
 
 <!-- DEDICATED YIELD TAB: DETAILED DAILY AND MONTHLY REPORTS -->
@@ -1248,10 +1264,150 @@ function verifySettingsPassword(){
   }
 }
 
+function renderPlannedVsActual(){
+  const MACHINE_EFFICIENCY = 0.85;
+  const fmt = n => {
+    const v = Number(n || 0);
+    return Number.isInteger(v) ? v.toLocaleString() : v.toLocaleString(undefined,{maximumFractionDigits:1});
+  };
+  const dateInput = $('plannedActualDate');
+  const selectedDate = dateInput?.value || getOeeProductionDayKey(new Date());
+  if(dateInput && !dateInput.value) dateInput.value = selectedDate;
+
+  // Actual production comes ONLY from the existing Daily Production Log (db.production).
+  // Daily log schema: date, machine, length (gross metres), rejection (rejected metres).
+  const productionLogs = Array.isArray(db.production) ? db.production : [];
+  const actualForDate = (dayKey, line) => productionLogs.reduce((sum, p) => {
+    if(!p || String(p.date || '').slice(0,10) !== dayKey) return sum;
+    if(normalizeLineCode(p.machine) !== line) return sum;
+    // Yield module convention: p.length is gross production before rejection.
+    // Net good metres (actual production) = gross production - rejection.
+    const gross = Math.max(0, Number(p.length) || 0);
+    const reject = Math.max(0, Number(p.rejection) || 0);
+    const good = Math.max(0, gross - reject);
+    sum.gross += gross;
+    sum.good += good;
+    sum.reject += reject;
+    sum.total += good; // Achievement compares net good metres against planned production.
+    sum.entries++;
+    return sum;
+  }, {gross:0,good:0,reject:0,total:0,entries:0});
+
+  const dayStartMs = dayKey => getOeeDayStart(dayKey);
+  const dayEndMs = dayKey => dayStartMs(dayKey) + 24*60*60*1000;
+
+  function isPlannedForStream(log, stream){
+    const perStream = log.streamStopTypes && log.streamStopTypes[stream];
+    const type = String(perStream || log.stopType || '').toLowerCase();
+    return type === 'planned';
+  }
+
+  function plannedDowntimeForStream(dayKey, line, stream){
+    const from = dayStartMs(dayKey), to = dayEndMs(dayKey);
+    let minutes = 0;
+    (Array.isArray(db.machineRunLogs) ? db.machineRunLogs : []).forEach(log => {
+      if(!log || normalizeLineCode(log.line) !== line || !log.stopDateTime) return;
+      const streamName = String(log.stream || '');
+      const applies = streamName === stream || streamName === 'ALL' || streamName.toLowerCase().includes('all') || (!streamName && log.streams && log.streams[stream] !== undefined);
+      if(!applies || !isPlannedForStream(log,stream)) return;
+      const stop = new Date(log.stopDateTime).getTime();
+      const resume = log.resumeDateTime ? new Date(log.resumeDateTime).getTime() : Date.now();
+      if(!Number.isFinite(stop) || !Number.isFinite(resume) || resume <= stop) return;
+      const overlapStart = Math.max(from,stop), overlapEnd = Math.min(to,resume);
+      if(overlapEnd > overlapStart) minutes += (overlapEnd-overlapStart)/60000;
+    });
+    return Math.min(1440,minutes);
+  }
+
+  function historicalSpeed(dayKey,line,stream){
+    // Planned production uses the approved Ideal Speed, never the actual running-speed history.
+    // The app does not currently keep dated history for Ideal Speed, so past planned figures
+    // are estimated using the line's current approved Ideal Speed.
+    const currentIdeal = Number(db.lineStates?.[line]?.idealSpeed);
+    return Number.isFinite(currentIdeal) && currentIdeal > 0 ? currentIdeal : 0;
+  }
+
+  function plannedForDateLine(dayKey,line){
+    let planned = 0, plannedStopStreamMins = 0, speedMissing = false, usedCurrentFallback = false;
+    STREAMS.forEach(stream => {
+      const speed = historicalSpeed(dayKey,line,stream);
+      const downtime = plannedDowntimeForStream(dayKey,line,stream);
+      plannedStopStreamMins += downtime;
+      if(speed <= 0){ speedMissing = true; return; }
+      const speedKey = actualSpeedHistoryKey(dayKey,line,stream);
+      const hasHistoric = Number(db.actualSpeedHistory && db.actualSpeedHistory[speedKey]) > 0;
+      if(!hasHistoric) usedCurrentFallback = true;
+      planned += Math.max(0,1440-downtime) * speed * MACHINE_EFFICIENCY;
+    });
+    return {planned,plannedStopStreamMins,speedMissing,usedCurrentFallback};
+  }
+
+  function calculateDay(dayKey){
+    let planned=0, actual=0, gross=0, good=0, reject=0, entries=0, missingSpeedLines=0, fallbackLines=0;
+    const lines = LINES.map(line => {
+      const a = actualForDate(dayKey,line);
+      const p = plannedForDateLine(dayKey,line);
+      planned += p.planned; actual += a.good; gross += a.gross; good += a.good; reject += a.reject; entries += a.entries;
+      if(p.speedMissing) missingSpeedLines++;
+      if(p.usedCurrentFallback) fallbackLines++;
+      return {line,...a,...p,achievement:p.planned>0 ? a.good/p.planned*100 : null};
+    });
+    return {dayKey,planned,actual,gross,good,reject,entries,missingSpeedLines,fallbackLines,achievement:planned>0 ? actual/planned*100 : null,lines};
+  }
+
+  const selected = calculateDay(selectedDate);
+  const gap = selected.actual - selected.planned;
+  const kpis = [
+    ['Planned production',`${fmt(selected.planned)} m`,'blue'],
+    ['Actual good production',`${fmt(selected.actual)} m`,'green'],
+    ['Achievement',selected.achievement===null?'—':`${selected.achievement.toFixed(1)}%`,'amber'],
+    ['Production gap',`${gap>=0?'+':''}${fmt(gap)} m`,gap>=0?'green':'red']
+  ];
+  const kpiHost = $('plannedActualKpis');
+  if(kpiHost) kpiHost.innerHTML = kpis.map(([label,value,tone])=>`<div class="card"><div class="metric-label">${label}</div><div class="metric" style="color:${tone==='green'?'#16834a':tone==='red'?'#b42318':tone==='amber'?'#b45309':'#2563eb'}">${value}</div></div>`).join('');
+
+  const rows = selected.lines.map(r=>`<tr>
+    <td><strong>${r.line}</strong></td>
+    <td>${r.linespeed || STREAMS.map(s=>historicalSpeed(selectedDate,r.line,s)).filter(v=>v>0).map(v=>v.toFixed(2)).join(' / ') || '<span style="color:#b45309">Not set</span>'}</td>
+    <td>85%</td>
+    <td>${fmt(r.plannedStopStreamMins)}</td>
+    <td>${fmt(r.planned)}</td>
+    <td>${fmt(r.gross)}</td>
+    <td>${fmt(r.reject)}</td>
+    <td><strong>${fmt(r.good)}</strong></td>
+    <td>${r.achievement===null?'—':`<strong style="color:${r.achievement>=100?'#16834a':'#b45309'}">${r.achievement.toFixed(1)}%</strong>`}</td>
+    <td>${r.planned>0?`${r.total-r.planned>=0?'+':''}${fmt(r.total-r.planned)}`:'—'}</td>
+  </tr>`).join('');
+
+  const historyDates = [...new Set(productionLogs.map(p=>String(p?.date||'').slice(0,10)).filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d)))].sort((a,b)=>b.localeCompare(a));
+  if(!historyDates.includes(selectedDate)) historyDates.unshift(selectedDate);
+  const historyRows = historyDates.map(day=>{
+    const d=calculateDay(day);
+    return `<tr>
+      <td><button class="btn secondary small" type="button" onclick="$('plannedActualDate').value='${day}';renderPlannedVsActual()">${day}</button></td>
+      <td>${fmt(d.planned)}</td><td>${fmt(d.gross)}</td><td>${fmt(d.reject)}</td><td><strong>${fmt(d.actual)}</strong></td>
+      <td>${d.achievement===null?'—':d.achievement.toFixed(1)+'%'}</td>
+      <td>${d.planned>0?`${d.actual-d.planned>=0?'+':''}${fmt(d.actual-d.planned)}`:'—'}</td>
+      <td>${d.entries}</td>
+    </tr>`;
+  }).join('');
+
+  const host = $('plannedActualTable');
+  if(host) host.innerHTML = `
+    <h3 style="margin:4px 0 8px">Selected Date – Line-wise Production (${selectedDate})</h3>
+    <table><thead><tr><th>Line</th><th>Standard speed<br>(m/min/stream)</th><th>Efficiency</th><th>Planned downtime<br>(stream-min)</th><th>Planned (m)</th><th>Gross production (m)</th><th>Rejected (m)</th><th>Actual good production (m)</th><th>Achievement (good/planned)</th><th>Gap (m)</th></tr></thead>
+    <tbody>${rows}</tbody>
+    <tfoot><tr><th colspan="4">Total</th><th>${fmt(selected.planned)}</th><th>${fmt(selected.gross)}</th><th>${fmt(selected.reject)}</th><th>${fmt(selected.actual)}</th><th>${selected.achievement===null?'—':selected.achievement.toFixed(1)+'%'}</th><th>${fmt(gap)}</th></tr></tfoot></table>
+    <h3 style="margin:18px 0 8px">Historical Daily Production – All Available Daily Log Data</h3>
+    <div class="table-wrap compact-log-wrap"><table><thead><tr><th>Production date</th><th>Planned (m)</th><th>Gross production (m)</th><th>Rejected (m)</th><th>Actual good production (m)</th><th>Achievement (good/planned)</th><th>Gap (m)</th><th>Log entries</th></tr></thead><tbody>${historyRows || '<tr><td colspan="8">No Daily Production Log entries found.</td></tr>'}</tbody></table></div>
+    <p class="note" style="margin-top:8px">${selected.entries} Daily Production Log entr${selected.entries===1?'y':'ies'} matched for ${selectedDate}. Actual good production = gross production (Daily Production Log length) − rejection (Yield module calculation). Historical planned targets use the current approved Ideal Speed because the app does not store dated Ideal Speed changes. ${selected.missingSpeedLines?`Ideal Speed is missing for ${selected.missingSpeedLines} line(s); those planned targets are shown as zero.`:''}</p>`;
+}
+
 function renderAll(){
   ensureMachineStateShape();
   updateAutoBackupUI();
   renderDashboard();
+  renderPlannedVsActual();
   renderDies();
   renderAvailableDies();
   renderProduction();
@@ -2641,13 +2797,14 @@ function renderFourMonthTrendDashboard(){
       oee = availability * performance * quality * 100;
     }
 
-    let prodGood = 0, reject = 0;
+    let prodGross = 0, reject = 0;
     db.production.forEach(p => {
       if((p.date || '').slice(0,7) !== month.key) return;
-      prodGood += Math.max(0, Number(p.length || 0));
+      prodGross += Math.max(0, Number(p.length || 0));
       reject += Math.max(0, Number(p.rejection || 0));
     });
-    const gross = prodGood + reject;
+    const prodGood = Math.max(0, prodGross - reject);
+    const gross = prodGross;
     const yieldPct = gross > 0 ? (prodGood / gross) * 100 : null;
 
     return {
@@ -2799,7 +2956,7 @@ function renderMonthWiseYield(){
     if(!monthMap[ym]){
       monthMap[ym] = { totalM: 0, rejM: 0, entries: 0, activeDays: new Set(), dies: new Set() };
     }
-    monthMap[ym].totalM += Number(p.length || 0);
+    monthMap[ym].totalM += Math.max(0, Number(p.length || 0));
     monthMap[ym].rejM += Number(p.rejection || 0);
     monthMap[ym].entries += 1;
     monthMap[ym].activeDays.add(p.date);
@@ -2821,20 +2978,21 @@ function renderMonthWiseYield(){
     let item = monthMap[ym];
     let [yr, mo] = ym.split('-').map(Number);
     let label = new Date(yr, mo - 1, 1).toLocaleString('default', { month: 'long', year: 'numeric' });
-    let grossInput = item.totalM + item.rejM;
-    let yieldPct = grossInput > 0 ? (item.totalM / grossInput * 100) : 100;
+    let grossInput = item.totalM;
+    let goodM = Math.max(0, grossInput - item.rejM);
+    let yieldPct = grossInput > 0 ? (goodM / grossInput * 100) : 100;
     let rejPct = grossInput > 0 ? (item.rejM / grossInput * 100) : 0;
     let barColor = yieldPct >= 95 ? '#16834a' : yieldPct >= 90 ? '#b96b00' : '#c62828';
 
-    grandGood += item.totalM;
+    grandGood += goodM;
     grandRej += item.rejM;
     grandEntries += item.entries;
 
     return `<tr>
       <td><strong>${esc(label)}</strong> <span class="sub">(${esc(ym)})</span></td>
-      <td><strong>${num(item.totalM)} m</strong></td>
-      <td><strong style="color:${item.rejM > 0 ? 'var(--red)' : 'inherit'}">${num(item.rejM)} m</strong></td>
       <td><strong>${num(grossInput)} m</strong></td>
+      <td><strong style="color:${item.rejM > 0 ? 'var(--red)' : 'inherit'}">${num(item.rejM)} m</strong></td>
+      <td><strong>${num(goodM)} m</strong></td>
       <td><strong style="color:${rejPct > 5 ? 'var(--red)' : 'var(--muted)'}">${num(rejPct)}%</strong></td>
       <td><strong style="color:${barColor}">${num(yieldPct)}%</strong></td>
       <td>
@@ -2855,9 +3013,9 @@ function renderMonthWiseYield(){
 
   rowsHtml += `<tr style="background:#f8faff;font-weight:800;border-top:2px solid var(--line)">
     <td>Total (${sortedMonths.length} ${sortedMonths.length === 1 ? 'Month' : 'Months'})</td>
-    <td>${num(grandGood)} m</td>
-    <td style="color:${grandRej > 0 ? 'var(--red)' : 'inherit'}">${num(grandRej)} m</td>
     <td>${num(grandGross)} m</td>
+    <td style="color:${grandRej > 0 ? 'var(--red)' : 'inherit'}">${num(grandRej)} m</td>
+    <td>${num(grandGood)} m</td>
     <td style="color:${grandRejPct > 5 ? 'var(--red)' : 'var(--muted)'}">${num(grandRejPct)}%</td>
     <td style="color:${grandColor}">${num(grandYieldPct)}%</td>
     <td>
@@ -2875,9 +3033,9 @@ function renderMonthWiseYield(){
       <thead>
         <tr>
           <th>Month</th>
-          <th>Gross Good Production (m)</th>
+          <th>Gross Production (m)</th>
           <th>Rejection (m)</th>
-          <th>Total Output (m)</th>
+          <th>Good Production (m)</th>
           <th>Rejection %</th>
           <th>Yield Efficiency %</th>
           <th style="width:200px">Production vs Rejection Yield</th>
@@ -2901,13 +3059,13 @@ function renderYieldOverview(){
   const selectedMonth = $('yieldOverviewMonthFilter')?.value || defaultMonth;
 
   function calcYield(records){
-    let good = 0, reject = 0;
+    let gross = 0, reject = 0;
     records.forEach(p => {
-      good += Number(p.length || 0);
-      reject += Number(p.rejection || 0);
+      gross += Math.max(0, Number(p.length || 0));
+      reject += Math.max(0, Number(p.rejection || 0));
     });
-    const gross = good + reject;
-    return { pct: gross > 0 ? good / gross * 100 : 100, good, reject };
+    const good = Math.max(0, gross - reject);
+    return { pct: gross > 0 ? good / gross * 100 : 100, good, reject, gross };
   }
 
   const yesterdayData = calcYield(db.production.filter(p => (p.date || '').trim() === selectedDate));
@@ -2967,12 +3125,12 @@ function renderDayWiseYield(){
     let d = p.date;
     if(pYear === currYear && pMonth === currMonth){
       if(!currentMonthMap[d]) currentMonthMap[d] = { totalM: 0, rejM: 0, entries: 0 };
-      currentMonthMap[d].totalM += Number(p.length || 0);
+      currentMonthMap[d].totalM += Math.max(0, Number(p.length || 0));
       currentMonthMap[d].rejM += Number(p.rejection || 0);
       currentMonthMap[d].entries += 1;
     } else if(pYear === prevYear && pMonth === prevMonth){
       if(!previousMonthMap[d]) previousMonthMap[d] = { totalM: 0, rejM: 0, entries: 0 };
-      previousMonthMap[d].totalM += Number(p.length || 0);
+      previousMonthMap[d].totalM += Math.max(0, Number(p.length || 0));
       previousMonthMap[d].rejM += Number(p.rejection || 0);
       previousMonthMap[d].entries += 1;
     }
@@ -2989,15 +3147,17 @@ function renderDayWiseYield(){
   function buildRows(datesMap, datesArr){
     return datesArr.map(d => {
       let item = datesMap[d];
-      let grossInput = item.totalM + item.rejM;
-      let yieldPct = grossInput > 0 ? (item.totalM / grossInput * 100) : 100;
+      let grossInput = item.totalM;
+      let goodM = Math.max(0, grossInput - item.rejM);
+      let yieldPct = grossInput > 0 ? (goodM / grossInput * 100) : 100;
       let rejPct = grossInput > 0 ? (item.rejM / grossInput * 100) : 0;
       let barColor = yieldPct >= 95 ? '#16834a' : yieldPct >= 90 ? '#b96b00' : '#c62828';
 
       return `<tr>
         <td style="padding-left: 20px;"><strong>${esc(d)}</strong></td>
-        <td><strong>${num(item.totalM)} m</strong></td>
+        <td><strong>${num(grossInput)} m</strong></td>
         <td><strong style="color:${item.rejM > 0 ? 'var(--red)' : 'inherit'}">${num(item.rejM)} m</strong></td>
+        <td><strong>${num(goodM)} m</strong></td>
         <td><strong style="color:${rejPct > 5 ? 'var(--red)' : 'var(--muted)'}">${num(rejPct)}%</strong></td>
         <td><strong style="color:${barColor}">${num(yieldPct)}%</strong></td>
         <td>
@@ -3014,18 +3174,18 @@ function renderDayWiseYield(){
 
   let htmlSections = '';
 
-  htmlSections += `<tr class="group-header-row"><td colspan="7">Current Month: ${currentMonthTitle}</td></tr>`;
+  htmlSections += `<tr class="group-header-row"><td colspan="8">Current Month: ${currentMonthTitle}</td></tr>`;
   if(currentDates.length > 0){
     htmlSections += buildRows(currentMonthMap, currentDates);
   } else {
-    htmlSections += `<tr><td colspan="7" style="text-align:center; color:var(--muted); font-style:italic; padding: 12px;">No production records for current month</td></tr>`;
+    htmlSections += `<tr><td colspan="8" style="text-align:center; color:var(--muted); font-style:italic; padding: 12px;">No production records for current month</td></tr>`;
   }
 
-  htmlSections += `<tr class="group-header-row"><td colspan="7">🔵 Previous Month: ${previousMonthTitle}</td></tr>`;
+  htmlSections += `<tr class="group-header-row"><td colspan="8">🔵 Previous Month: ${previousMonthTitle}</td></tr>`;
   if(previousDates.length > 0){
     htmlSections += buildRows(previousMonthMap, previousDates);
   } else {
-    htmlSections += `<tr><td colspan="7" style="text-align:center; color:var(--muted); font-style:italic; padding: 12px;">No production records for previous month</td></tr>`;
+    htmlSections += `<tr><td colspan="8" style="text-align:center; color:var(--muted); font-style:italic; padding: 12px;">No production records for previous month</td></tr>`;
   }
 
   $('dailyYieldTable').innerHTML = `
@@ -3033,8 +3193,9 @@ function renderDayWiseYield(){
       <thead>
         <tr>
           <th>Date</th>
-          <th>Gross Good Production (m)</th>
+          <th>Gross Production (m)</th>
           <th>Rejection (m)</th>
+          <th>Good Production (m)</th>
           <th>Rejection %</th>
           <th>Yield Efficiency %</th>
           <th style="width:200px">Production vs Rejection Yield</th>
